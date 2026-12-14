@@ -33,14 +33,13 @@
         <!-- Pi 카메라 멈춤/복구 알림 -->
         <div id="cameraAlert" class="container mt-3"></div>
 
-        {% if tapo_enabled %}
+        {% if cameras|length > 1 %}
         <ul class="nav nav-pills justify-content-center mt-3" id="camTabs">
+            {% for cam in cameras %}
             <li class="nav-item">
-                <button class="nav-link" type="button" data-cam="pi" onClick="setCam('pi')">Pi 카메라</button>
+                <button class="nav-link" type="button" data-cam="{{ cam.id }}" onClick="setCam(this.dataset.cam)">{{ cam.name }}</button>
             </li>
-            <li class="nav-item">
-                <button class="nav-link" type="button" data-cam="tapo" onClick="setCam('tapo')">Tapo</button>
-            </li>
+            {% endfor %}
         </ul>
         {% endif %}
 
@@ -75,11 +74,12 @@
         </div>
 
         <script>
-            const TAPO_ENABLED = {{ 'true' if tapo_enabled else 'false' }};
+            // 서버가 알려준 카메라 id 목록 (탭 순서). 저장된 카메라가 없어졌으면 첫 카메라로
+            const CAMERA_IDS = {{ cameras | map(attribute='id') | list | tojson }};
             const WEEKDAYS = ['일', '월', '화', '수', '목', '금', '토'];
             const player = document.getElementById('player');
 
-            let currentCam = 'pi';
+            let currentCam = CAMERA_IDS[0];
             let clips = [];      // 녹화가 끝난 10분 단위 영상, 오래된 순
             let selectedDay = null;
             let playingIndex = -1;
@@ -93,7 +93,7 @@
             }
 
             function setCam(cam) {
-                if (cam === 'tapo' && !TAPO_ENABLED) cam = 'pi';
+                if (!CAMERA_IDS.includes(cam)) cam = CAMERA_IDS[0];
                 currentCam = cam;
                 localStorage.setItem('recCam', cam);
                 document.querySelectorAll('#camTabs .nav-link').forEach(tab => {
@@ -203,7 +203,7 @@
                 if (playingIndex >= 0 && playingIndex + 1 < clips.length) play(playingIndex + 1);
             });
 
-            setCam(localStorage.getItem('recCam') || 'pi');
+            setCam(localStorage.getItem('recCam'));
         </script>
         <script src="/static/js/status_alert.js"></script>
     </body>

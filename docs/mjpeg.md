@@ -2,7 +2,7 @@
 
 ## 역할
 
-카메라의 최신 프레임을 JPEG로 압축해서 브라우저에 계속 보낸다. `<img src="/video_feed">` 한 줄로 실시간 영상을 보여준다. Pi 카메라와 Tapo 카메라마다 `MjpegStream`이 하나씩 있다.
+카메라의 최신 프레임을 JPEG로 압축해서 브라우저에 계속 보낸다. `<img src="/video_feed/<카메라 id>">` 한 줄로 실시간 영상을 보여준다. 카메라마다 `MjpegStream`이 하나씩 있다.
 
 **지금은 예비 경로다.** 실시간 영상은 WebRTC(H.264)로 보낸다 (`docs/webrtc_video.md`). 페이지는 WebRTC가 3번 연속 실패할 때, 또는 주소에 `?mjpeg`를 붙였을 때만 MJPEG를 쓴다.
 

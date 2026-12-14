@@ -1,7 +1,7 @@
 # Home CCTV
 
 집에 있는 고양이를 밖에서도 보기 위해 Raspberry Pi 4로 만든 홈 CCTV.
-카메라 2대(Pi 카메라 + Tapo C210)의 실시간 영상·소리, 팬틸트 제어, 24시간 녹화, 움직임 감지를 웹 한 곳에서 제공한다.
+카메라 여러 대(Pi 카메라 + Tapo 여러 대, 지금은 거실·안방·서재 3대)의 실시간 영상·소리, 팬틸트 제어, 24시간 녹화, 움직임 감지를 웹 한 곳에서 제공한다. Tapo는 `.env` 설정만으로 더 붙일 수 있다.
 외부 접속은 포트포워딩 없이 Tailscale HTTPS로만 열고, Tapo 카메라도 제조사 클라우드 대신 집 안 네트워크(RTSP/ONVIF)로 직접 받는다.
 
 <div>
@@ -36,7 +36,7 @@ flowchart LR
     CAM["Pi 카메라 (IMX219)"] --> PC
     MIC["USB 마이크"] --> AU
     PT -- I2C --> SERVO["PCA9685 + 서보 2개"]
-    TAPO["Tapo C210"] -- "RTSP stream2 / ONVIF" --> TC
+    TAPO["Tapo × N<br/>(C210, TC72)"] -- "RTSP stream2 / ONVIF" --> TC
     TAPO -- "RTSP stream1" --> RE
     USB[("USB 저장소<br/>/mnt/cctv")]
 
@@ -59,7 +59,7 @@ flowchart LR
 
 | 분류 | 사용 기술 | 용도 |
 |---|---|---|
-| 하드웨어 | Raspberry Pi 4, Camera Module v2(IMX219), Arducam B0283 팬틸트(PCA9685 + GH-S37D), USB 마이크, Tapo C210, USB 저장소 | |
+| 하드웨어 | Raspberry Pi 4, Camera Module v2(IMX219), Arducam B0283 팬틸트(PCA9685 + GH-S37D), USB 마이크, Tapo C210·TC72, USB 저장소 | |
 | 언어 | Python 3.11, JavaScript | |
 | 웹 | Flask, Bootstrap 5, python-dotenv | 서버, 세션 로그인, 화면 |
 | 카메라 | Picamera2(libcamera), OpenCV | Pi 카메라 캡처·H.264 인코딩, 이미지 처리 |
@@ -76,7 +76,8 @@ flowchart LR
 Home-CCTV/
 ├── app.py              # Flask 앱, 라우트, 구성 요소 생성과 연결
 ├── picam.py            # Pi 카메라 캡처, 날짜/시각 표시, 멈춤 감지·자동 복구
-├── tapo.py             # Tapo C210 영상(RTSP), PTZ(ONVIF), 마이크
+├── cameras.py          # 카메라 목록 (.env에서 id·이름·접속 정보), 카메라 추가는 설정만으로
+├── tapo.py             # Tapo 영상(RTSP), PTZ(ONVIF), 마이크, 끊긴 이유(인증 실패 포함)
 ├── pan_tilt.py         # 팬틸트 서보, 부드러운 이동, 위치 저장
 ├── recorder.py         # 24시간 녹화, 3일 보관 정리, 녹화 목록
 ├── motion.py           # 움직임 감지 (흔들림 보정 프레임 비교)
@@ -100,7 +101,8 @@ Home-CCTV/
 | Pi 카메라 | 화각 62°(센서 모드 지정), 날짜/시각 표시 | 운영 중 | [picam](docs/picam.md) |
 | Pi 카메라 멈춤 복구 | 5초 무응답 감지 → 카메라 다시 열기 → 안 되면 서비스 재시작, 웹 배너 | 운영 중 (실제 센서 멈춤에서의 복구는 미확인) | [picam](docs/picam.md) |
 | 팬틸트 | 코사인 가감속으로 부드럽게 이동, 위치 저장 | 운영 중 | [pan_tilt](docs/pan_tilt.md) |
-| Tapo 연동 | RTSP 영상·소리, ONVIF PTZ | 운영 중 | [tapo](docs/tapo.md) |
+| Tapo 연동 | RTSP 영상·소리, ONVIF PTZ, 끊긴 이유 구분(Wi-Fi·재부팅·계정 인증 실패) | 운영 중 | [tapo](docs/tapo.md) |
+| 여러 카메라 | 카메라 목록을 `.env`로 설정(id와 이름 분리, 실시간 화질 선택), 탭·녹화·움직임 감지가 대수와 상관없이 동작 | 운영 중 (거실·안방·서재) | [cameras](docs/cameras.md) |
 | 실시간 소리 | WebRTC, Pi USB 마이크 / Tapo 마이크, iOS 지원 | 운영 중 | [audio](docs/audio.md) |
 | 24시간 녹화 | 10분 MP4, 3일 보관, 공간 부족 시 자동 정리, 웹 재생·다운로드 | 운영 중 | [recorder](docs/recorder.md) |
 | 움직임 감지 | 흔들림 보정 프레임 비교, 녹화 목록에 표시 | 운영 중 | [motion](docs/motion.md) |
@@ -120,7 +122,7 @@ Home-CCTV/
 - Pi 카메라 + Arducam B0283 팬틸트 (I2C 켜기), USB 마이크
 - 녹화용 USB 저장소 (ext4, `/mnt/cctv`)
 - Tailscale 계정
-- (선택) Tapo C210 + Tapo 앱에서 만든 카메라 계정
+- (선택) Tapo 카메라(C210, TC72 등 RTSP/ONVIF 지원 모델) + Tapo 앱에서 만든 카메라 계정, 공유기에서 IP 고정
 
 ### 설치
 
@@ -137,10 +139,18 @@ SECRET_KEY=<임의의 긴 문자열>
 MICHAEL_PASSWORD=<로그인 비밀번호>
 NATALIA_PASSWORD=<로그인 비밀번호>
 
-# Tapo 카메라 (없으면 Pi 카메라만 사용)
+# 카메라 이름과 Tapo 목록 ("id:이름"을 쉼표로, 없으면 Pi 카메라만 사용)
+PI_CAMERA_NAME=거실
+TAPO_CAMERAS=tapo:안방,tapo2:서재
+
+# Tapo 카메라마다 접속 정보 (접두어 = id를 대문자로 + "_")
 TAPO_IP=<카메라 고정 IP>
 TAPO_USER=<카메라 계정>
 TAPO_PASSWORD=<카메라 계정 비밀번호>
+TAPO2_IP=<카메라 고정 IP>
+TAPO2_USER=<카메라 계정>
+TAPO2_PASSWORD=<카메라 계정 비밀번호>
+TAPO2_LIVE_STREAM=stream1   # (선택) 실시간 보기 화질, 기본 stream2(저화질)
 ```
 
 ### 실행

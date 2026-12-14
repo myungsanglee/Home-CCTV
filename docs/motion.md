@@ -2,7 +2,7 @@
 
 ## 역할
 
-두 카메라(Pi, Tapo)의 화면에서 움직임을 찾아, **움직임이 있었던 분(minute)** 을 기록한다. 녹화 페이지는 이 기록으로 움직임이 있었던 10분 구간을 주황색으로 표시하고 "움직임 구간만" 볼 수 있게 한다. 24시간 녹화는 그대로 두고, 긴 녹화에서 볼 만한 곳을 찾는 용도다.
+모든 카메라(Pi, Tapo 여러 대)의 화면에서 움직임을 찾아, **움직임이 있었던 분(minute)** 을 기록한다. 녹화 페이지는 이 기록으로 움직임이 있었던 10분 구간을 주황색으로 표시하고 "움직임 구간만" 볼 수 있게 한다. 24시간 녹화는 그대로 두고, 긴 녹화에서 볼 만한 곳을 찾는 용도다.
 
 ## 코드 구조
 
@@ -11,11 +11,11 @@
 | 상수 (`CHECK_FPS`, `SIZE`, …) | 감지 설정 (아래 표) |
 | `MotionLog` | 움직임이 있었던 분을 `recordings/<cam>/motion/YYYYMMDD.txt`에 한 줄씩 (`HHMM`), 같은 분은 한 번만 |
 | `motion_minutes(cam, days)` | 녹화 목록용: 주어진 날짜들의 움직임 분 집합 |
-| `clean_motion_logs()` | 보관 기간 지난 기록 파일 삭제 (`RecordingCleaner`가 부름) |
+| `clean_motion_logs()` | 보관 기간 지난 기록 파일 삭제 (`RecordingCleaner`가 부름). 녹화 폴더가 있는 모든 카메라(`recorded_cameras()`) |
 | `shake_compensated_ratio(prev, gray)` | 카메라 흔들림을 보정한 뒤 바뀐 픽셀 비율 계산 (핵심 알고리즘) |
 | `FrameMotion` | 카메라 하나를 맡는 감지 스레드 |
 
-`FrameMotion(cam_name, camera, mover)`는 두 카메라에 똑같이 쓴다.
+`FrameMotion(cam_name, camera, mover)`는 모든 카메라에 똑같이 쓴다 (카메라마다 하나, `cam_name`은 카메라 id).
 - `camera`: `frame` 속성으로 최신 프레임을 주는 객체 (`picam.VideoGet`, `tapo.TapoCamera`)
 - `mover`: `last_move` 속성으로 카메라를 마지막으로 돌린 시각을 주는 객체 (`pan_tilt.PanTiltServo`, `tapo.TapoCamera`)
 
@@ -26,7 +26,7 @@
 | **OpenCV** | 축소, 흑백, 흐림, 프레임 차이, 위상 상관, 이동 보정 | 필요한 연산이 모두 C로 구현돼 있어 라즈베리파이에서도 빠름 (비교 1번 약 9ms) |
 | **NumPy** | 배열 계산 | OpenCV 이미지가 NumPy 배열 |
 
-딥러닝 객체 인식(YOLO 등)은 쓰지 않았다. 고양이·사람 구분은 못 하지만, 라즈베리파이 4 CPU로 24시간 두 카메라를 돌리기에 부담이 거의 없고(카메라당 CPU 약 3%), 학습 데이터나 모델이 필요 없다.
+딥러닝 객체 인식(YOLO 등)은 쓰지 않았다. 고양이·사람 구분은 못 하지만, 라즈베리파이 4 CPU로 24시간 여러 카메라를 돌리기에 부담이 거의 없고(카메라당 CPU 약 3%), 학습 데이터나 모델이 필요 없다.
 
 ## 동작 원리
 

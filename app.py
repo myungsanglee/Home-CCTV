@@ -13,13 +13,14 @@ from aiortc import AudioStreamTrack, RTCConfiguration, RTCPeerConnection, RTCSes
 from dotenv import load_dotenv
 from flask import Flask, abort, jsonify, render_template, Response, request, redirect, url_for, session, flash, send_file
 
-from applog import recent_errors, setup_logging, supervised_thread
+from applog import recent_errors, redact, setup_logging, supervised_thread
 from audio import AudioFanout
+from cameras import PI_ID, Camera, pi_camera_name, tapo_configs
 from mjpeg import MjpegStream
 from motion import FrameMotion
 from picam import VideoGet, run_with_timeout
 from pan_tilt import PanTiltServo
-from recorder import CAMERAS, PiRecorder, RecordingCleaner, TapoRecorder, list_recordings, recording_path, stop_all
+from recorder import PiRecorder, RecordingCleaner, TapoRecorder, list_recordings, recording_path, stop_all
 from tapo import TapoCamera, TapoLive
 from webrtc_video import EncodedVideoTrack, H264Fanout, prefer_h264
 
@@ -89,14 +90,21 @@ def api_login_required(view):
     return wrapper
 
 
-def tapo_ptz(method, *args):
-    if tapo is None:
-        return "tapo not configured", 503
-    try:
-        getattr(tapo, method)(*args)
-    except Exception as e:
-        return f"tapo error: {e}", 502
-    return "ok"
+# 카메라 id -> Camera (화면 탭 순서대로). 아래 __main__에서 채움
+cameras = {}
+
+
+def find_camera(cam_id):
+    """요청한 카메라. 없는 id면 404"""
+    cam = cameras.get(cam_id)
+    if cam is None:
+        abort(404)
+    return cam
+
+
+def camera_list():
+    """화면(탭)에 넘길 카메라 목록"""
+    return [{"id": cam.id, "name": cam.name} for cam in cameras.values()]
 
 
 def valid_login(id, password):
@@ -144,7 +152,7 @@ def logout():
 @app.route("/get_cam")
 def get_cam():
     if "id" in session:
-        return render_template("get_cam.html", tapo_enabled=tapo is not None)
+        return render_template("get_cam.html", cameras=camera_list())
     else:
         flash("Please Login")
         return redirect(url_for("login"))
@@ -162,7 +170,7 @@ def errors_page():
     if "id" not in session:
         flash("Please Login")
         return redirect(url_for("login"))
-    return render_template("errors.html")
+    return render_template("errors.html", cameras=camera_list())
 
 
 @app.route("/errors/list")
@@ -176,21 +184,20 @@ def recordings():
     if "id" not in session:
         flash("Please Login")
         return redirect(url_for("login"))
-    return render_template("recordings.html", tapo_enabled=tapo is not None)
+    return render_template("recordings.html", cameras=camera_list())
 
 
 @app.route("/recordings/list")
 @api_login_required
 def recordings_list():
-    cam = request.args.get("cam", "pi")
-    if cam not in CAMERAS:
-        abort(404)
-    return jsonify(list_recordings(cam))
+    cam = find_camera(request.args.get("cam", PI_ID))
+    return jsonify(list_recordings(cam.id))
 
 
 @app.route("/recordings/file/<cam>/<name>")
 @api_login_required
 def recordings_file(cam, name):
+    find_camera(cam)
     path = recording_path(cam, name)
     if path is None:
         abort(404)
@@ -199,20 +206,13 @@ def recordings_file(cam, name):
                      as_attachment=request.args.get("download") == "1", download_name=f"{cam}_{name}")
 
 
-@app.route("/video_feed")
-def video_feed():
+@app.route("/video_feed/<cam_id>")
+def video_feed(cam_id):
+    """예비 실시간 영상 (MJPEG). 평소에는 WebRTC(/offer)를 씀"""
     if "id" not in session:
         return redirect(url_for("login"))
-    return Response(pi_stream.frames(), mimetype="multipart/x-mixed-replace; boundary=frame")
-
-
-@app.route("/video_feed/tapo")
-def video_feed_tapo():
-    if "id" not in session:
-        return redirect(url_for("login"))
-    if tapo is None:
-        return "tapo not configured", 503
-    return Response(tapo_stream.frames(), mimetype="multipart/x-mixed-replace; boundary=frame")
+    cam = find_camera(cam_id)
+    return Response(cam.mjpeg.frames(), mimetype="multipart/x-mixed-replace; boundary=frame")
 
 
 @app.route("/offer", methods=["POST"])
@@ -223,11 +223,11 @@ def offer():
     params = request.json
 
     # media: "video"(실시간 영상) 또는 "audio"(소리 버튼). 둘은 따로 연결함
-    use_tapo = params.get("cam") == "tapo" and tapo_live is not None
+    cam = find_camera(params.get("cam", PI_ID))
     want_video = params.get("media") == "video"
     # 연결 시작/끝을 기록해서 화면이 끊기는 원인을 나중에 확인할 수 있게 함
     # (reason: 브라우저가 이 연결을 왜 새로 만들었는지 - 처음, 탭 전환, 재연결 이유 등)
-    label = f"{'영상' if want_video else '소리'} {'tapo' if use_tapo else 'pi'}"
+    label = f"{'영상' if want_video else '소리'} {cam.id}"
     reason = str(params.get("reason", "-"))[:40]
     rtc_log.info(f"WebRTC {label} 연결 요청 (이유: {reason})")
     started = time.time()
@@ -237,9 +237,9 @@ def offer():
         # 외부 STUN 서버로 공인 주소를 알아내는 단계를 빼서 연결마다 5초씩 기다리던 것을 없앰
         pc = RTCPeerConnection(RTCConfiguration(iceServers=[]))
         if want_video:
-            track = EncodedVideoTrack(tapo_live.video if use_tapo else pi_video, webrtc_loop)
+            track = EncodedVideoTrack(cam.live_video, webrtc_loop)
         else:
-            track = MicrophoneTrack(tapo_live.audio if use_tapo else pi_audio)
+            track = MicrophoneTrack(cam.live_audio)
         pcs.add(pc)
 
         @pc.on("connectionstatechange")
@@ -270,53 +270,34 @@ def offer():
     return jsonify(result)
 
 
-@app.route("/servo/center")
+# Pi 서보: 버튼 한 번에 (팬, 틸트) 각도를 얼마나 바꿀지. Tapo는 같은 방향을 ONVIF PTZ로 보냄
+PI_SERVO_STEPS = {"right": (1, 0), "left": (-1, 0), "up": (0, 1), "down": (0, -1)}
+
+
+@app.route("/servo/<direction>")
 @api_login_required
-def servo_center():
-    if request.args.get("cam") == "tapo":
-        return tapo_ptz("center")
-    pan_tilt_servo.set_pan_angle(45)
-    pan_tilt_servo.set_tilt_angle(45)
-    return "ok"
-
-
-@app.route("/servo/right")
-@api_login_required
-def servo_right():
-    if request.args.get("cam") == "tapo":
-        return tapo_ptz("move", "right", per_angle)
-    angle = min(90, pan_tilt_servo.get_pan_angle() + per_angle)
-    pan_tilt_servo.set_pan_angle(angle)
-    return "ok"
-
-
-@app.route("/servo/left")
-@api_login_required
-def servo_left():
-    if request.args.get("cam") == "tapo":
-        return tapo_ptz("move", "left", per_angle)
-    angle = max(0, pan_tilt_servo.get_pan_angle() - per_angle)
-    pan_tilt_servo.set_pan_angle(angle)
-    return "ok"
-
-
-@app.route("/servo/up")
-@api_login_required
-def servo_up():
-    if request.args.get("cam") == "tapo":
-        return tapo_ptz("move", "up", per_angle)
-    angle = min(90, pan_tilt_servo.get_tilt_angle() + per_angle)
-    pan_tilt_servo.set_tilt_angle(angle)
-    return "ok"
-
-
-@app.route("/servo/down")
-@api_login_required
-def servo_down():
-    if request.args.get("cam") == "tapo":
-        return tapo_ptz("move", "down", per_angle)
-    angle = max(0, pan_tilt_servo.get_tilt_angle() - per_angle)
-    pan_tilt_servo.set_tilt_angle(angle)
+def servo(direction):
+    if direction != "center" and direction not in PI_SERVO_STEPS:
+        abort(404)
+    cam = find_camera(request.args.get("cam", PI_ID))
+    if cam.ptz is not None:
+        try:
+            if direction == "center":
+                cam.ptz.center()
+            else:
+                cam.ptz.move(direction, per_angle)
+        except Exception as e:
+            return f"tapo error: {redact(str(e))}", 502
+        return "ok"
+    if direction == "center":
+        pan_tilt_servo.set_pan_angle(45)
+        pan_tilt_servo.set_tilt_angle(45)
+        return "ok"
+    dpan, dtilt = PI_SERVO_STEPS[direction]
+    if dpan:
+        pan_tilt_servo.set_pan_angle(min(90, max(0, pan_tilt_servo.get_pan_angle() + dpan * per_angle)))
+    if dtilt:
+        pan_tilt_servo.set_tilt_angle(min(90, max(0, pan_tilt_servo.get_tilt_angle() + dtilt * per_angle)))
     return "ok"
 
 
@@ -337,13 +318,14 @@ if __name__ == "__main__":
         "natalia": os.environ["NATALIA_PASSWORD"],
     }
 
+    # 카메라 목록: Pi 카메라 + .env의 TAPO_CAMERAS에 적은 Tapo들 (cameras.py)
     picam = VideoGet().start()
-    tapo = None
-    if os.environ.get("TAPO_IP") and os.environ.get("TAPO_USER"):
-        tapo = TapoCamera(os.environ["TAPO_IP"], os.environ["TAPO_USER"], os.environ["TAPO_PASSWORD"]).start()
-    pi_stream = MjpegStream(picam)
-    tapo_stream = MjpegStream(tapo) if tapo else None
-    tapo_live = TapoLive(tapo.rtsp_url) if tapo else None
+    cameras[PI_ID] = Camera(PI_ID, pi_camera_name(os.environ), picam, MjpegStream(picam), pi_video, pi_audio)
+    for cfg in tapo_configs(os.environ):
+        tapo = TapoCamera(cfg.id, cfg.name, cfg.ip, cfg.user, cfg.password, cfg.live_stream).start()
+        live = TapoLive(tapo)
+        cameras[cfg.id] = Camera(cfg.id, cfg.name, tapo, MjpegStream(tapo), live.video, live.audio, ptz=tapo)
+    logging.getLogger("cctv").info("카메라: " + ", ".join(f"{cam.name}({cam.id})" for cam in cameras.values()))
     pan_tilt_servo = PanTiltServo()
     per_angle = 5
 
@@ -359,14 +341,16 @@ if __name__ == "__main__":
 
     # 24시간 녹화 (USB /mnt/cctv), 3일 보관
     PiRecorder(picam, pi_audio, pi_video).start()
-    if tapo:
-        TapoRecorder(tapo.record_url).start()
+    for cam in cameras.values():
+        if cam.ptz is not None:
+            TapoRecorder(cam.ptz).start()
     RecordingCleaner().start()
 
-    # 움직임 감지: 두 카메라 모두 실시간 화면 프레임을 비교
-    FrameMotion("pi", picam, pan_tilt_servo).start()
-    if tapo:
-        FrameMotion("tapo", tapo, tapo).start()
+    # 움직임 감지: 모든 카메라가 실시간 화면 프레임을 비교 (Pi는 서보, Tapo는 PTZ를 돌린 직후 쉼)
+    FrameMotion(PI_ID, picam, pan_tilt_servo).start()
+    for cam in cameras.values():
+        if cam.ptz is not None:
+            FrameMotion(cam.id, cam.frames, cam.ptz).start()
 
     def _shutdown(signum, frame):
         # 서비스 종료/재시작 시 녹화 파일을 제대로 닫은 다음 끝냄

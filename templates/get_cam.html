@@ -33,14 +33,13 @@
         <!-- Pi 카메라 멈춤/복구 알림 -->
         <div id="cameraAlert" class="container mt-3"></div>
 
-        {% if tapo_enabled %}
+        {% if cameras|length > 1 %}
         <ul class="nav nav-pills justify-content-center mt-3" id="camTabs">
+            {% for cam in cameras %}
             <li class="nav-item">
-                <button class="nav-link" type="button" data-cam="pi" onClick="setCam('pi')">Pi 카메라</button>
+                <button class="nav-link" type="button" data-cam="{{ cam.id }}" onClick="setCam(this.dataset.cam)">{{ cam.name }}</button>
             </li>
-            <li class="nav-item">
-                <button class="nav-link" type="button" data-cam="tapo" onClick="setCam('tapo')">Tapo</button>
-            </li>
+            {% endfor %}
         </ul>
         {% endif %}
 
@@ -144,12 +143,12 @@
         </div>
 
         <script>
-            const VIDEO_FEEDS = { pi: "{{ url_for('video_feed') }}", tapo: "{{ url_for('video_feed_tapo') }}" };
-            const TAPO_ENABLED = {{ 'true' if tapo_enabled else 'false' }};
-            let currentCam = 'pi';
+            // 서버가 알려준 카메라 id 목록 (탭 순서). 저장된 카메라가 없어졌으면 첫 카메라로
+            const CAMERA_IDS = {{ cameras | map(attribute='id') | list | tojson }};
+            let currentCam = CAMERA_IDS[0];
 
             function setCam(cam) {
-                if (cam === 'tapo' && !TAPO_ENABLED) cam = 'pi';
+                if (!CAMERA_IDS.includes(cam)) cam = CAMERA_IDS[0];
                 currentCam = cam;
                 localStorage.setItem('cam', cam);
                 resetZoom();
@@ -500,7 +499,7 @@
                 mjpegEl.classList.toggle('d-none', !on);
                 videoEl.classList.toggle('d-none', on);
                 // 안 보일 때는 주소를 비워서 MJPEG 연결(큰 용량)을 끊음
-                if (on) mjpegEl.src = VIDEO_FEEDS[currentCam];
+                if (on) mjpegEl.src = `/video_feed/${encodeURIComponent(currentCam)}`;
                 else mjpegEl.removeAttribute('src');
             }
 
@@ -600,7 +599,7 @@
                 }
             });
 
-            setCam(localStorage.getItem('cam') || 'pi');
+            setCam(localStorage.getItem('cam'));
 
             const savedAngle = localStorage.getItem('perAngle') || '5';
             const radio = document.querySelector(`input[name="degreeRadios"][value="${savedAngle}"]`);

@@ -9,7 +9,7 @@ import cv2
 import numpy as np
 
 from applog import supervised_thread
-from recorder import KEEP_DAYS, camera_dir, storage_ready
+from recorder import KEEP_DAYS, camera_dir, recorded_cameras, storage_ready
 
 # 움직임이 있었던 분(minute)을 카메라별, 날짜별 파일에 기록: <recordings>/<cam>/motion/YYYYMMDD.txt
 MOTION_DIRNAME = "motion"
@@ -67,7 +67,7 @@ def motion_minutes(cam, days):
 
 def clean_motion_logs():
     cutoff = (datetime.now() - timedelta(days=KEEP_DAYS + 1)).strftime("%Y%m%d")
-    for cam in ("pi", "tapo"):
+    for cam in recorded_cameras():
         d = _motion_dir(cam)
         if not os.path.isdir(d):
             continue
@@ -99,7 +99,7 @@ def shake_compensated_ratio(prev, gray):
 
 
 class FrameMotion:
-    """실시간 화면용으로 이미 받고 있는 프레임을 작게 줄여 이전 프레임과 비교 (Pi, Tapo 공통)
+    """실시간 화면용으로 이미 받고 있는 프레임을 작게 줄여 이전 프레임과 비교 (모든 카메라 공통)
     (카메라 떨림으로 화면 전체가 흔들린 건 보정하고, 최근 3번 중 2번 이상 움직임일 때만 기록)
 
     camera: frame 속성으로 최신 프레임을 주는 객체 (VideoGet, TapoCamera)

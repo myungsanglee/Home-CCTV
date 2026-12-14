@@ -53,12 +53,27 @@
 
         <script>
             const pad = (n) => String(n).padStart(2, '0');
+            // 로그 출처 이름 -> 화면 표시. 카메라별 작업은 "종류:카메라id"(예: tapo-camera:tapo2)나
+            // "카메라id-motion" 형식이라 카메라 이름을 붙여서 보여줌
+            const CAMERA_NAMES = Object.fromEntries({{ cameras | tojson }}.map(c => [c.id, c.name]));
             const SOURCE_NAMES = {
-                'pi-camera': 'Pi 카메라', 'pi-recorder': 'Pi 녹화', 'pi-motion': 'Pi 움직임 감지',
-                'tapo': 'Tapo', 'tapo-camera': 'Tapo 카메라', 'tapo-recorder': 'Tapo 녹화', 'tapo-motion': 'Tapo 움직임 감지',
-                'tapo-audio': 'Tapo 소리', 'recorder': '녹화', 'recording-cleaner': '녹화 정리',
-                'mjpeg-encoder': '실시간 영상', 'webrtc-loop': '실시간 소리', 'app': '웹 요청', 'cctv': '서비스',
+                'pi-camera': 'Pi 카메라', 'pi-recorder': 'Pi 녹화', 'pan-tilt': '서보',
+                'tapo': 'Tapo', 'tapo-camera': 'Tapo 영상', 'tapo-network': 'Tapo 네트워크 확인',
+                'tapo-recorder': 'Tapo 녹화', 'tapo-recorder-input': 'Tapo 녹화 입력', 'tapo-live': 'Tapo 실시간',
+                'recorder': '녹화', 'recording-cleaner': '녹화 정리', 'webrtc': '실시간 연결',
+                'mjpeg-encoder': '예비 실시간 영상', 'webrtc-loop': '실시간 연결', 'app': '웹 요청', 'cctv': '서비스',
             };
+
+            function sourceName(source) {
+                if (SOURCE_NAMES[source]) return SOURCE_NAMES[source];
+                const [kind, camId] = source.split(':');
+                if (camId) return `${SOURCE_NAMES[kind] || kind} (${CAMERA_NAMES[camId] || camId})`;
+                if (source.endsWith('-motion')) {
+                    const id = source.slice(0, -'-motion'.length);
+                    return `${CAMERA_NAMES[id] || id} 움직임 감지`;
+                }
+                return source;
+            }
 
             function fmt(ts) {
                 const d = new Date(ts * 1000);
@@ -102,7 +117,7 @@
                     summary.appendChild(badge);
                     const source = document.createElement('strong');
                     source.className = 'me-2';
-                    source.textContent = SOURCE_NAMES[g.source] || g.source;
+                    source.textContent = sourceName(g.source);
                     summary.appendChild(source);
                     summary.appendChild(document.createTextNode(g.message));
                     const when = document.createElement('div');

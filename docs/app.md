@@ -13,19 +13,20 @@
 ```
 setup_logging()                         로그 설정
 VideoGet().start()                      Pi 카메라 캡처
-TapoCamera(...).start()                 Tapo 영상 (.env에 설정이 있을 때만)
-MjpegStream(...) × 2                    예비 실시간 영상 (MJPEG)
-TapoLive(...)                           Tapo 실시간 영상·마이크 (보거나 들을 때만 연결)
+tapo_configs(.env) 마다:                Tapo 카메라 수만큼 (docs/cameras.md)
+    TapoCamera(...).start()             Tapo 영상 (움직임 감지, 예비 MJPEG), PTZ
+    TapoLive(...)                       Tapo 실시간 영상·마이크 (보거나 들을 때만 연결)
+cameras[id] = Camera(...)               카메라 목록 (화면 탭 순서). MjpegStream(예비 MJPEG)도 카메라마다
 PanTiltServo()                          서보 (저장된 위치로 이동)
 sounddevice.InputStream(...).start()    USB 마이크 (한 번만 열고 유지)
-PiRecorder / TapoRecorder / RecordingCleaner   24시간 녹화, 보관 정리 (PiRecorder 인코더 출력은 실시간 영상에도)
-FrameMotion × 2                         움직임 감지
+PiRecorder / TapoRecorder × N / RecordingCleaner   24시간 녹화, 보관 정리 (PiRecorder 인코더 출력은 실시간 영상에도)
+FrameMotion × 카메라 수                 움직임 감지
 signal(SIGTERM/SIGINT) → 녹화 정리 후 종료
 picam.on_fatal → 녹화 정리 후 os._exit(1)
 app.run(host="127.0.0.1", port=5000, threaded=True)
 ```
 
-Tapo 설정(`TAPO_IP`, `TAPO_USER`)이 없으면 Tapo 관련 부분을 모두 건너뛰고 Pi 카메라만으로 동작한다.
+Tapo 설정(`TAPO_CAMERAS`와 카메라별 `<ID>_IP/USER/PASSWORD`)이 없으면 Pi 카메라만으로 동작한다. 라우트는 전역 변수 대신 `cameras` 목록에서 id로 카메라를 찾는다(`find_camera`, 없는 id면 404).
 
 ### 라우트
 
@@ -33,11 +34,11 @@ Tapo 설정(`TAPO_IP`, `TAPO_USER`)이 없으면 Tapo 관련 부분을 모두 �
 |---|---|---|
 | `/`, `/login`, `/logout` | — | 첫 화면, 로그인/로그아웃 |
 | `/get_cam` | 페이지 | 실시간 화면 |
-| `/video_feed`, `/video_feed/tapo` | 페이지 | 예비 MJPEG 스트림 |
-| `/offer` | 페이지 | WebRTC 연결. `media: "video"`면 실시간 영상(`docs/webrtc_video.md`), 아니면 소리(`docs/audio.md`) |
-| `/servo/<방향>?cam=tapo` | API | 서보/PTZ 이동, Center |
+| `/video_feed/<카메라 id>` | 페이지 | 예비 MJPEG 스트림 |
+| `/offer` | 페이지 | WebRTC 연결 (`cam`: 카메라 id). `media: "video"`면 실시간 영상(`docs/webrtc_video.md`), 아니면 소리(`docs/audio.md`) |
+| `/servo/<방향>?cam=<카메라 id>` | API | 방향(`up/down/left/right/center`) 이동. Pi는 서보, Tapo는 ONVIF PTZ |
 | `/set/angle` | API | 버튼 한 번에 움직일 각도 |
-| `/recordings`, `/recordings/list`, `/recordings/file/<cam>/<name>` | 페이지/API | 녹화 목록, 재생·다운로드 |
+| `/recordings`, `/recordings/list?cam=<id>`, `/recordings/file/<id>/<name>` | 페이지/API | 녹화 목록, 재생·다운로드 |
 | `/status` | API | 카메라 멈춤 상태 + 최근 오류 시각 (배너용) |
 | `/errors`, `/errors/list` | 페이지/API | 오류 목록 |
 
@@ -73,10 +74,10 @@ Tapo 설정(`TAPO_IP`, `TAPO_USER`)이 없으면 Tapo 관련 부분을 모두 �
 ### 실시간 화면 `get_cam.html`
 
 - **실시간 영상**: WebRTC로 H.264를 받아 `<video>`에 보여준다. 끊기면 마지막 화면을 둔 채 다시 연결하고, 3번 연속 실패하면 MJPEG `<img>`로 바꾼다. 다른 앱/탭으로 가면 연결을 끊는다 (`docs/webrtc_video.md`).
-- **카메라 탭**: Pi 카메라 / Tapo. 영상 연결, 버튼 요청(`?cam=tapo`), 소리 공급원이 같이 바뀐다. 마지막 탭은 `localStorage`에 기억.
+- **카메라 탭**: 서버가 준 카메라 목록(거실, 안방, 서재 …)으로 만든다. 영상 연결, 버튼 요청(`?cam=<id>`), 소리 공급원이 같이 바뀐다. 마지막 탭은 `localStorage`에 기억하고, 그 카메라가 목록에서 없어졌으면 첫 카메라를 보여준다.
 - **방향 버튼, 각도 선택(1°~20°), Center**: 고른 각도도 `localStorage`에 기억하고 페이지를 열 때 서버에 다시 보낸다.
 - **소리 버튼**: WebRTC (`docs/audio.md`).
-- **화면 저장 버튼**: 지금 보이는 `<video>`(또는 예비 `<img>`)의 프레임을 캔버스에 그려 JPEG로 만든다. 모바일은 공유 창(`navigator.share`)의 "이미지 저장"으로 사진 앱에, PC는 다운로드. iOS는 공유 창을 버튼을 누른 그 순간 열어야 해서, `toDataURL` → `atob`로 비동기 없이 파일을 만든다. 확대 중이어도 원본 1280x720 전체가 저장된다.
+- **화면 저장 버튼**: 지금 보이는 `<video>`(또는 예비 `<img>`)의 프레임을 캔버스에 그려 JPEG로 만든다. 모바일은 공유 창(`navigator.share`)의 "이미지 저장"으로 사진 앱에, PC는 다운로드. iOS는 공유 창을 버튼을 누른 그 순간 열어야 해서, `toDataURL` → `atob`로 비동기 없이 파일을 만든다. 확대 중이어도 실시간 영상 원본 해상도(거실·안방 1280x720, 서재 2560x1440) 전체가 저장된다.
 - **영상 확대** (브라우저 확대가 아니라 영상만):
   - 더블탭/더블클릭: 누른 곳을 중심으로 2배, 다시 하면 원래대로.
   - 두 손가락: 1~4배. 시작할 때 손가락 사이에 있던 영상 지점이 손가락 사이를 따라오도록 계산한다.

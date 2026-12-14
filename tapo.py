@@ -20,8 +20,8 @@ log = logging.getLogger("tapo")
 WSDL_DIR = os.environ.get("ONVIF_WSDL_DIR", "/home/michael/.local/lib/python3.4/site-packages/wsdl")
 ONVIF_PORT = 2020
 RTSP_PORT = 554
-STREAM = "stream2"  # 실시간 화면용 1280x720
-RECORD_STREAM = "stream1"  # 녹화용 2304x1296
+STREAM = "stream2"  # 저화질 (C210 1280x720, TC72 640x360): 움직임 감지, 예비 MJPEG, 기본 실시간 보기
+RECORD_STREAM = "stream1"  # 고화질 (C210 2304x1296, TC72 2560x1440): 녹화
 
 EVENTS_NS = "http://www.onvif.org/ver10/events/wsdl"
 PULLPOINT_KEY = EVENTS_NS + "/PullPointSubscription"
@@ -30,6 +30,13 @@ PULLPOINT_KEY = EVENTS_NS + "/PullPointSubscription"
 WATCH_INTERVAL = 2         # 이 간격(초)으로 RTSP 포트에 접속했다 바로 닫아봄
 OFFLINE_RECENT = 60        # 영상이 끊겼을 때 이 시간(초) 안에 응답 없던 적이 있으면 Wi-Fi 끊김으로 봄
 OFFLINE_REASON = "카메라가 네트워크에서 응답하지 않음 (Wi-Fi 끊김 의심)"
+REFUSED_REASON = "카메라가 연결을 거부함 (재부팅 중일 수 있음)"
+STREAM_REASON = "카메라는 응답하지만 영상이 끊김"
+AUTH_REASON = "카메라 계정 인증 실패 (Tapo 앱의 카메라 계정과 .env 확인, 비밀번호를 바꿨다면 카메라 재부팅)"
+# 인증 실패 중 재시도 간격: Tapo는 인증 실패가 몇 번(3분에 8번으로도) 쌓이면 올바른 계정까지 RTSP를 잠금.
+# 잠긴 동안 계속 두드리지 않도록 카메라당 한 번만, 1분부터 두 배씩 최대 10분 간격으로 시도 (AuthGate)
+AUTH_RETRY_FIRST = 60
+AUTH_RETRY_MAX = 600
 
 # ONVIF 좌표(-1 ~ 1)를 각도로 변환하기 위한 C210 스펙 (좌우 360도, 상하 114도)
 PAN_DEG_PER_UNIT = 360.0 / 2.0
@@ -68,26 +75,115 @@ def probe_rtsp(host, port=RTSP_PORT, timeout=2):
     """연결이 끊긴 이유를 구분하려고 카메라 RTSP 포트에 직접 연결해봄"""
     try:
         socket.create_connection((host, port), timeout=timeout).close()
-        return "카메라는 응답하지만 영상이 끊김"
+        return STREAM_REASON
     except ConnectionRefusedError:
-        return "카메라가 연결을 거부함 (재부팅 중일 수 있음)"
+        return REFUSED_REASON
     except OSError:
         return OFFLINE_REASON
 
 
-def camera_offline(reason):
-    return reason == OFFLINE_REASON
+def is_auth_error(exc):
+    """PyAV(FFmpeg)가 RTSP 접속에서 401 Unauthorized를 받았는지"""
+    return isinstance(exc, av.error.HTTPUnauthorizedError)
+
+
+def rtsp_auth_failed(rtsp_url, timeout=5):
+    """RTSP에 한 번 접속해서 계정 인증이 거절되는지 확인 (OpenCV는 401을 구분해서 알려주지 않음)"""
+    try:
+        av.open(rtsp_url, options={"rtsp_transport": "tcp"}, timeout=timeout).close()
+    except Exception as e:
+        return is_auth_error(e)
+    return False
+
+
+class AuthGate:
+    """카메라 하나의 RTSP 계정 인증 상태 (영상, 녹화, 실시간 보기가 함께 씀)
+
+    인증 실패가 보고되면 정해진 시각까지 아무도 새로 접속하지 않고, 시각이 되면 한 곳만 시도해 봄.
+    성공하면 모두 다시 접속하고, 또 실패하면 대기 시간을 두 배로 늘림 (최대 10분).
+    """
+
+    def __init__(self):
+        self._lock = Lock()
+        self.failing = False
+        self._retry_at = 0.0
+        self._backoff = AUTH_RETRY_FIRST
+
+    def may_try(self):
+        """지금 새 RTSP 접속을 해도 되는지. 인증 실패 중이면 대기 시간이 지난 뒤 한 곳에만 True"""
+        with self._lock:
+            if not self.failing:
+                return True
+            now = time.time()
+            if now < self._retry_at:
+                return False
+            # 이 시도의 결과가 나올 때까지 다른 곳은 기다리게 함
+            self._retry_at = now + self._backoff
+            return True
+
+    def wait(self, stopped=lambda: False):
+        while not stopped() and not self.may_try():
+            time.sleep(1)
+
+    def failed(self):
+        with self._lock:
+            if self.failing:
+                self._backoff = min(self._backoff * 2, AUTH_RETRY_MAX)
+            self.failing = True
+            self._retry_at = time.time() + self._backoff
+
+    def succeeded(self):
+        with self._lock:
+            self.failing = False
+            self._backoff = AUTH_RETRY_FIRST
+
+    def camera_restarted(self):
+        """카메라가 재부팅 중이거나 네트워크에서 사라졌다 돌아옴: 잠금이 풀렸을 수 있어 기다리지 않고 바로 시도"""
+        with self._lock:
+            if self.failing:
+                self._retry_at = 0.0
+                self._backoff = AUTH_RETRY_FIRST
+
+
+def diagnose(host, rtsp_url, auth=None):
+    """끊긴 이유: 네트워크 응답 없음 / 연결 거부 / 계정 인증 실패 / 영상만 끊김
+
+    포트가 응답하면 계정 확인을 위해 한 번 더 접속해 보는데, 이미 인증 실패 중이면(auth.failing)
+    접속하지 않고 인증 실패로 봄 (잠긴 카메라에 시도를 더 쌓지 않으려고)
+    """
+    reason = probe_rtsp(host)
+    if reason != STREAM_REASON:
+        return reason
+    if auth is not None and auth.failing:
+        return AUTH_REASON
+    if rtsp_auth_failed(rtsp_url):
+        if auth is not None:
+            auth.failed()
+        return AUTH_REASON
+    return reason
+
+
+def needs_attention(reason):
+    """녹화 쪽이 경고로 남길 이유인지. Wi-Fi 끊김은 영상 쪽(TapoCamera) 경고 하나로 충분해서 일반 기록으로.
+    인증 실패는 경고: 잠긴 동안 이미 열려 있던 영상 연결은 계속 살아 있어서 영상 쪽이 경고를 못 남길 수 있음"""
+    return reason != OFFLINE_REASON
 
 
 class TapoCamera:
-    """RTSP 영상은 전용 스레드로 계속 받아오고, PTZ는 ONVIF로 제어"""
+    """RTSP 영상은 전용 스레드로 계속 받아오고, PTZ는 ONVIF로 제어
 
-    def __init__(self, ip, user, password):
+    cam_id: 스레드 이름, 로그에 쓰는 카메라 id. name: 로그 문장에 쓰는 이름 (예: 안방)
+    """
+
+    def __init__(self, cam_id, name, ip, user, password, live_stream=STREAM):
+        self.cam_id = cam_id
+        self.name = name
         self.ip = ip
         self.user = user
         self.password = password
-        self.rtsp_url = self.stream_url(STREAM)
-        self.record_url = self.stream_url(RECORD_STREAM)
+        self.rtsp_url = self.stream_url(STREAM)            # 움직임 감지, 예비 MJPEG (디코딩하므로 저화질)
+        self.record_url = self.stream_url(RECORD_STREAM)   # 녹화 (고화질)
+        self.live_url = self.stream_url(live_stream)       # 실시간 보기 (디코딩 없이 그대로 전달)
 
         self._frame = self._placeholder("Connecting to Tapo...")
         self._lock = Lock()
@@ -96,6 +192,7 @@ class TapoCamera:
         self._token = None
         self.last_move = 0.0  # 마지막으로 PTZ를 움직인 시각 (움직임 감지에서 사용)
         self.last_offline = 0.0  # 마지막으로 카메라가 네트워크에서 응답하지 않은 시각
+        self.auth = AuthGate()  # 계정 인증 실패 상태 (녹화, 실시간 보기와 함께 씀)
         self.stopped = False
 
     def stream_url(self, stream):
@@ -114,43 +211,63 @@ class TapoCamera:
 
     def start(self):
         self.stopped = False
-        supervised_thread("tapo-camera", self.get)
-        supervised_thread("tapo-network", self._watch_network)
+        supervised_thread(f"tapo-camera:{self.cam_id}", self.get)
+        supervised_thread(f"tapo-network:{self.cam_id}", self._watch_network)
         return self
 
     def _watch_network(self):
         """OpenCV는 연결이 끊긴 걸 한참 뒤에야 알아채서, 그때 확인하면 카메라 Wi-Fi가 이미 돌아와 있을 수 있음.
         그래서 2초마다 확인해서 마지막으로 응답이 없던 시각을 기억해둠"""
         while not self.stopped:
-            if camera_offline(probe_rtsp(self.ip)):
+            reason = probe_rtsp(self.ip)
+            if reason == OFFLINE_REASON:
                 self.last_offline = time.time()
+            if reason != STREAM_REASON:
+                # 재부팅(연결 거부)이나 Wi-Fi 끊김: 돌아오면 인증 잠금이 풀렸을 수 있음
+                # (계정 없이 포트만 확인하므로 이 감시 자체는 인증 실패를 늘리지 않음)
+                self.auth.camera_restarted()
             time.sleep(WATCH_INTERVAL)
 
     def _disconnect_reason(self):
         if time.time() - self.last_offline < OFFLINE_RECENT:
             return OFFLINE_REASON
-        return probe_rtsp(self.ip)
+        return diagnose(self.ip, self.rtsp_url, self.auth)
 
     def get(self):
         disconnected_at = None
         while not self.stopped:
+            self.auth.wait(lambda: self.stopped)
             cap = cv2.VideoCapture(self.rtsp_url)
             cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+            new_connection = True
             while not self.stopped:
                 ok, new_frame = cap.read()
                 if not ok:
                     break
+                if new_connection:
+                    # 새로 접속해서 받은 첫 프레임 = 계정 인증 통과 (잠긴 동안에도 이미 열려 있던 연결은
+                    # 계속 프레임이 와서, 그건 인증이 풀렸다는 뜻이 아님)
+                    new_connection = False
+                    self.auth.succeeded()
                 if disconnected_at is not None:
-                    log.info(f"Tapo 영상 다시 연결됨 ({time.time() - disconnected_at:.0f}초 끊김)")
+                    log.info(f"{self.name} 영상 다시 연결됨 ({time.time() - disconnected_at:.0f}초 끊김)")
                     disconnected_at = None
                 with self._lock:
                     self._frame = new_frame
             cap.release()
             if not self.stopped:
-                # 연결이 끊기면 안내 화면을 보여주고 재연결 (끊긴 순간에 이유와 함께 한 번만 기록)
+                # 연결이 끊기면 안내 화면을 보여주고 재연결
+                # 끊긴 순간에 이유와 함께 한 번 기록하고, 끊긴 동안 인증 실패로 바뀌면 그때 한 번 더 기록
+                was_auth = self.auth.failing
+                reason = self._disconnect_reason()
                 if disconnected_at is None:
                     disconnected_at = time.time()
-                    log.warning(f"Tapo 영상 연결이 끊김: {self._disconnect_reason()}")
+                    log.warning(f"{self.name} 영상 연결이 끊김: {reason}")
+                elif reason == AUTH_REASON and not was_auth:
+                    log.warning(f"{self.name} 영상 연결이 끊김: {reason}")
+                if reason == AUTH_REASON and was_auth:
+                    # 대기 뒤 다시 해본 접속도 거절됨: 대기 시간을 늘림
+                    self.auth.failed()
                 with self._lock:
                     self._frame = self._placeholder("Tapo disconnected. Reconnecting...")
                 time.sleep(3)
@@ -197,8 +314,10 @@ class TapoLive:
     한 번의 RTSP 연결로 둘 다 받아서, 영상을 보면서 소리를 켜도 카메라 연결이 늘지 않음
     """
 
-    def __init__(self, rtsp_url, sample_rate=48000, chunk_size=960):
-        self.rtsp_url = rtsp_url
+    def __init__(self, camera, sample_rate=48000, chunk_size=960):
+        self.cam_id = camera.cam_id
+        self.rtsp_url = camera.live_url
+        self.auth = camera.auth
         self.sample_rate = sample_rate
         self.chunk_size = chunk_size
         self.video = H264Fanout(on_first_listener=self._ensure_running)
@@ -212,7 +331,7 @@ class TapoLive:
     def _ensure_running(self):
         with self._thread_lock:
             if self._thread is None:
-                self._thread = supervised_thread("tapo-live", self._run)
+                self._thread = supervised_thread(f"tapo-live:{self.cam_id}", self._run)
 
     def _run(self):
         while True:
@@ -220,11 +339,19 @@ class TapoLive:
                 if not self._in_use():
                     self._thread = None
                     return
+            if not self.auth.may_try():
+                # 계정 인증 실패 중: 잠긴 카메라에 시도를 쌓지 않도록 기다림
+                time.sleep(1)
+                continue
             try:
                 container = av.open(self.rtsp_url, options={"rtsp_transport": "tcp"}, timeout=10)
-            except Exception:
+            except Exception as e:
+                # 인증 실패 기록은 실시간 영상(TapoCamera) 쪽이 남김. 여기서는 상태만 알림
+                if is_auth_error(e):
+                    self.auth.failed()
                 time.sleep(3)
                 continue
+            self.auth.succeeded()
             try:
                 self._relay(container)
             except Exception:

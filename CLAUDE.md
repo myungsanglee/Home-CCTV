@@ -1,30 +1,32 @@
 # Home CCTV
 
-집 고양이를 밖에서 보기 위한 CCTV. Raspberry Pi 4 한 대가 웹 서버, 카메라 2대 영상/소리, 팬틸트 제어, 24시간 녹화, 움직임 감지를 모두 맡음. 기능 목록과 실행 방법은 README.md, 컴포넌트별 동작 원리는 `docs/<모듈명>.md`, 문제 해결 기록과 저장소 밖 설정(systemd, fstab, Tailscale 등)은 `docs/troubleshooting.md` 참고.
+집 고양이를 밖에서 보기 위한 CCTV. Raspberry Pi 4 한 대가 웹 서버, 카메라 여러 대(Pi 1 + Tapo N) 영상/소리, 팬틸트 제어, 24시간 녹화, 움직임 감지를 모두 맡음. 기능 목록과 실행 방법은 README.md, 컴포넌트별 동작 원리는 `docs/<모듈명>.md`, 문제 해결 기록과 저장소 밖 설정(systemd, fstab, Tailscale 등)은 `docs/troubleshooting.md` 참고.
 
 이 저장소는 GitHub에 공개돼 있음. IP, Tailscale 주소, 계정, 비밀번호 같은 값은 코드·문서·커밋 메시지에 넣지 말 것 (`.env`에만).
 
 ## 구성
 
 - `app.py`: Flask 앱, 라우트, 모든 구성 요소를 `if __name__ == "__main__"`에서 생성
+- `cameras.py`: 카메라 목록. `.env`의 `TAPO_CAMERAS=id:이름,…`와 카메라별 `<ID>_IP/USER/PASSWORD`에서 읽음. id는 주소·녹화 폴더용(바꾸지 말 것), 이름은 화면용. 코드는 `"tapo"`를 하드코딩하지 말고 카메라 id로 다룰 것
 - `picam.py`: Pi 카메라 캡처(`VideoGet`), 날짜/시각 표시, 멈춤 감시와 자동 복구
-- `tapo.py`: Tapo C210 RTSP 영상(`TapoCamera`, 움직임 감지·예비 MJPEG용), ONVIF PTZ, 실시간 영상·마이크(`TapoLive`)
+- `tapo.py`: Tapo RTSP 영상(`TapoCamera`, 움직임 감지·예비 MJPEG용), ONVIF PTZ, 실시간 영상·마이크(`TapoLive`), 끊긴 이유 구분(`diagnose`, 인증 실패 포함). 카메라마다 하나씩
 - `pan_tilt.py`: PCA9685 + GH-S37D 서보 2개, 부드럽게 움직이기(백그라운드 스레드)
 - `recorder.py`: 24시간 녹화(10분 MP4), 3일 보관 정리, 녹화 목록
-- `motion.py`: 두 카메라 공통 움직임 감지(`FrameMotion`, 흔들림 보정)
+- `motion.py`: 모든 카메라 공통 움직임 감지(`FrameMotion`, 흔들림 보정)
 - `webrtc_video.py`: 실시간 영상 WebRTC. 압축된 H.264를 다시 압축하지 않고 전달(`H264Fanout`, `EncodedVideoTrack`). Pi는 녹화 인코더 출력을 나눠 씀
 - `mjpeg.py`: 예비 실시간 영상(WebRTC 실패 시, `?mjpeg`). 프레임당 JPEG 한 번만 인코딩해서 공유
 - `audio.py`: 소리 나눠 보내기(`AudioFanout`), 실시간 소리는 WebRTC(aiortc)
 - `applog.py`: 로그 설정, `supervised_thread`(백그라운드 작업이 죽으면 다시 시작)
 
-하드웨어: Pi 카메라 Module v2(IMX219, 1640x1232 센서 모드로 가로 62°), Arducam B0283 팬틸트(PCA9685 I2C 0x40, 채널 0=틸트, 1=팬), USB 마이크, 녹화용 USB(ext4, `/mnt/cctv`), Tapo C210.
+하드웨어: Pi 카메라 Module v2(IMX219, 1640x1232 센서 모드로 가로 62°), Arducam B0283 팬틸트(PCA9685 I2C 0x40, 채널 0=틸트, 1=팬), USB 마이크, 녹화용 USB(ext4, `/mnt/cctv`), Tapo C210(안방, id `tapo`), Tapo TC72(서재, id `tapo2`, stream2가 640x360이라 실시간 보기는 stream1). Pi 카메라는 거실(id `pi`).
 
 ## 운영
 
 - 서비스: `sudo systemctl restart cctv` (`/etc/systemd/system/cctv.service`, 저장소 밖)
 - 웹은 `127.0.0.1:5000`에서만 열리고 Tailscale HTTPS(`tailscale serve`)로만 접속. 테스트는 `.env`의 계정으로 로그인한 `requests.Session`을 쓰고, 주소는 `tailscale status --json`의 `Self.DNSName`으로 얻을 것
 - 로그: `logs/app.log`(일반), `logs/error.log`(경고/오류), `logs/errors.jsonl`(웹 `/errors`용), `logs/camera_events.log`(카메라 멈춤), 그 밖은 `journalctl -u cctv`
-- 녹화: `/mnt/cctv/recordings/{pi,tapo}/`, 움직임 기록은 그 아래 `motion/`
+- 녹화: `/mnt/cctv/recordings/<카메라 id>/`, 움직임 기록은 그 아래 `motion/`
+- Tapo 카메라 계정 비밀번호를 바꾸면: `.env` 수정 → **카메라 재부팅**(안 하면 RTSP가 계속 401) → 서비스 재시작
 - 의존성: README의 "시작하기 > 설치" (apt + `requirements.txt`, pip은 `--break-system-packages`)
 
 ## 테스트할 때
@@ -48,6 +50,8 @@
 - **`picam2.stop()`/`stop_encoder()`는 멈출 수 있음**: 다시 열기는 `run_with_timeout`으로 감싸고, 안 되면 서비스 재시작으로 넘김
 - **RTSP 주소(카메라 계정 포함)를 외부 프로그램 명령줄에 넣지 말 것**: 명령줄은 `ps`, `/proc/<pid>/cmdline`으로 누구나 볼 수 있음. RTSP는 앱 안(PyAV/OpenCV)에서 열고, ffmpeg에는 표준 입력으로 넘김 (`recorder.TapoRecorder`)
 - **aiortc 코덱 고정은 `setRemoteDescription` 전에**: aiortc는 브라우저 offer를 적용하는 순간 코덱을 정함. 그 뒤에 `setCodecPreferences`를 하면 VP8이 선택되고 영상이 안 나옴
+- **인증 실패(401)에 몇 초마다 재시도하지 말 것**: Tapo는 인증 실패가 쌓이면(3분에 8번으로도) 올바른 계정까지 RTSP를 잠금(재부팅해야 풀림). 카메라마다 `tapo.AuthGate`로 시도를 한 곳에 모으고 1분~10분 간격
+- **실제 Tapo에 틀린 계정으로 시험하지 말 것**: 같은 카메라가 잠겨 녹화가 멈춤 (실제로 5분 멈춘 적 있음). 인증 실패 처리는 가짜 카메라(OpenCV·포트 확인을 바꿔 끼움)로 시험
 - **서버 WebRTC에 STUN 넣지 말 것**: Tailscale 안에서는 필요 없고, 공인 주소 확인에 연결마다 5초 걸림 (`iceServers=[]`)
 - **실시간 영상을 프레임으로 받아 aiortc에서 다시 압축하지 말 것**: 라즈베리파이 CPU로는 너무 무거움. `av.Packet`(압축된 H.264)을 넘김
 - iOS: 오디오는 버튼을 누른 그 순간에 무음 WAV를 loop 재생해서 잠금 해제, 공유 창(`navigator.share`)도 같은 순간에 열어야 함

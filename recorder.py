@@ -19,13 +19,13 @@ from picamera2.outputs import FfmpegOutput
 from picamera2.outputs.output import Output
 
 from applog import redact, supervised_thread
-from tapo import camera_offline, probe_rtsp
+from cameras import CAMERA_ID_RE
+from tapo import AUTH_REASON, diagnose, is_auth_error, needs_attention
 
 log = logging.getLogger("recorder")
 
 RECORD_MOUNT = os.environ.get("RECORD_MOUNT", "/mnt/cctv")
 RECORD_ROOT = os.path.join(RECORD_MOUNT, "recordings")
-CAMERAS = ("pi", "tapo")
 
 SEGMENT_SECONDS = 600  # 10분 단위 파일
 KEEP_DAYS = 3
@@ -48,6 +48,16 @@ def storage_ready():
 
 def camera_dir(cam):
     return os.path.join(RECORD_ROOT, cam)
+
+
+def recorded_cameras():
+    """녹화 폴더가 있는 카메라 id들. 설정에서 뺀 카메라의 옛 녹화도 보관 기간이 지나면 지우려고
+    설정 목록 대신 실제 폴더를 기준으로 함"""
+    try:
+        names = os.listdir(RECORD_ROOT)
+    except FileNotFoundError:
+        return []
+    return [n for n in names if CAMERA_ID_RE.match(n) and os.path.isdir(camera_dir(n))]
 
 
 def segment_args(cam):
@@ -101,15 +111,20 @@ class TapoRecorder:
     NUT 형식으로 넘기고, ffmpeg는 소리 변환·10분 분할 저장만 함.
     """
 
-    def __init__(self, rtsp_url):
-        self.rtsp_url = rtsp_url
+    def __init__(self, camera):
+        """camera: tapo.TapoCamera (id, 이름, 고화질 주소, 계정 인증 상태를 같이 씀)"""
+        self.cam_id = camera.cam_id
+        self.name = camera.name
+        self.rtsp_url = camera.record_url
+        self.auth = camera.auth
         self._proc = None
         self._stopping = False
         self._input_error = None
+        self._auth_failed = False
 
     def start(self):
         _recorders.append(self)
-        supervised_thread("tapo-recorder", self._run)
+        supervised_thread(f"tapo-recorder:{self.cam_id}", self._run)
         return self
 
     def stop(self):
@@ -133,12 +148,14 @@ class TapoRecorder:
     def _pump(self, proc):
         """RTSP를 받아 ffmpeg 표준 입력으로 넘김. 끝나면(끊김, 종료) 표준 입력을 닫아 ffmpeg가 파일을 닫게 함"""
         self._input_error = None
+        self._auth_failed = False
         inp = out = None
         try:
             # 받은 시각을 타임스탬프로 씀: RTSP 타임스탬프는 연결 직후 RTCP 동기화로 한 번 튀어서
             # 그대로 넘기면 앞부분 몇 초가 순서가 맞지 않아 버려짐 (Pi 녹화도 같은 방식)
             inp = av.open(self.rtsp_url, timeout=10, options={
                 "rtsp_transport": "tcp", "timeout": "10000000", "use_wallclock_as_timestamps": "1"})
+            self.auth.succeeded()
             sources = [inp.streams.video[0]] + list(inp.streams.audio[:1])
             out = av.open(proc.stdin, mode="w", format="nut")
             targets = {s.index: out.add_stream_from_template(s) for s in sources}
@@ -163,6 +180,9 @@ class TapoRecorder:
             # PyAV 오류 메시지에 주소(계정 포함)가 들어갈 수 있어 가림
             if not self._stopping:
                 self._input_error = redact(str(e)) or type(e).__name__
+                self._auth_failed = is_auth_error(e)
+                if self._auth_failed:
+                    self.auth.failed()
         finally:
             for container in (out, inp):
                 if container is not None:
@@ -186,52 +206,63 @@ class TapoRecorder:
 
     def _run(self):
         host = urlsplit(self.rtsp_url).hostname
-        down_since, retries = None, 0
+        down_since, retries, auth_logged = None, 0, False
         while not self._stopping:
             if not storage_ready():
                 _warn_no_storage_once_per_hour()
                 time.sleep(30)
                 continue
-            os.makedirs(camera_dir("tapo"), exist_ok=True)
+            # 계정 인증 실패 중이면 잠긴 카메라에 시도를 쌓지 않도록, 다시 해볼 차례가 올 때까지 기다림
+            self.auth.wait(lambda: self._stopping)
+            if self._stopping:
+                break
+            os.makedirs(camera_dir(self.cam_id), exist_ok=True)
             cmd = [
                 "ffmpeg", "-loglevel", "error",
                 "-f", "nut", "-i", "pipe:0",
                 "-c:v", "copy", "-c:a", "aac", "-b:a", "32k",
-            ] + segment_args("tapo")
+            ] + segment_args(self.cam_id)
             # 표준 입력에 영상 바이트를 쓰므로 text 모드 없이 (오류 출력은 _read_errors에서 직접 디코딩)
             self._proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE,
                                           preexec_fn=_kill_with_parent)
             errors = deque(maxlen=5)
             reader = Thread(target=self._read_errors, args=(self._proc, errors), daemon=True)
             reader.start()
-            pump = Thread(target=self._pump, args=(self._proc,), name="tapo-recorder-input", daemon=True)
+            pump = Thread(target=self._pump, args=(self._proc,), name=f"tapo-recorder-input:{self.cam_id}", daemon=True)
             pump.start()
             try:
                 code = self._proc.wait(timeout=TAPO_RECOVERED_AFTER)
             except subprocess.TimeoutExpired:
                 # 녹화가 이어지고 있음: 끊겨 있었다면 복구 기록을 한 줄 남김
                 if down_since is not None:
-                    log.info(f"Tapo 녹화 다시 시작됨 ({time.time() - down_since:.0f}초 끊김, 재시도 {retries}번)")
-                    down_since, retries = None, 0
+                    log.info(f"{self.name} 녹화 다시 시작됨 ({time.time() - down_since:.0f}초 끊김, 재시도 {retries}번)")
+                    down_since, retries, auth_logged = None, 0, False
                 code = self._proc.wait()
             pump.join(timeout=15)
             reader.join(timeout=2)
             if self._stopping:
                 break
             # 끊긴 동안 5초마다 하는 재시도는 기록하지 않고, 처음 끊긴 순간만 이유와 함께 기록
-            if down_since is None:
-                down_since = time.time()
-                reason = probe_rtsp(host)
-                if self._input_error:
-                    detail = f"RTSP: {self._input_error}"
+            # (끊긴 동안 계정 인증 실패로 바뀌면 그때 한 번 더 기록)
+            if down_since is None or (self._auth_failed and not auth_logged):
+                if down_since is None:
+                    down_since = time.time()
                 else:
-                    detail = f"ffmpeg: {errors[-1]}" if errors else f"ffmpeg 종료 코드 {code}"
-                message = f"Tapo 녹화가 끊김: {reason} ({detail})"
-                if camera_offline(reason):
-                    # 카메라가 네트워크에서 사라진 경우는 실시간 영상 쪽(tapo)이 같은 원인을 경고로 남김
-                    log.info(message)
+                    retries += 1
+                reason = AUTH_REASON if self._auth_failed else diagnose(host, self.rtsp_url, self.auth)
+                auth_logged = reason == AUTH_REASON
+                if self._input_error and not self._auth_failed:
+                    detail = f" (RTSP: {self._input_error})"
+                elif not self._input_error:
+                    detail = f" (ffmpeg: {errors[-1]})" if errors else f" (ffmpeg 종료 코드 {code})"
                 else:
+                    detail = ""
+                message = f"{self.name} 녹화가 끊김: {reason}{detail}"
+                if needs_attention(reason):
                     log.warning(message)
+                else:
+                    # Wi-Fi 끊김은 실시간 영상 쪽(tapo)이 같은 원인을 경고로 남김
+                    log.info(message)
             else:
                 retries += 1
             time.sleep(5)
@@ -469,7 +500,7 @@ def list_recordings(cam):
 
 
 def recording_path(cam, name):
-    if cam not in CAMERAS or not FILENAME_RE.match(name):
+    if not CAMERA_ID_RE.match(cam) or not FILENAME_RE.match(name):
         return None
     path = os.path.join(camera_dir(cam), name)
     return path if os.path.isfile(path) else None
@@ -501,7 +532,7 @@ class RecordingCleaner:
         cutoff = datetime.now() - timedelta(days=KEEP_DAYS)
         # 각 카메라의 가장 최근 파일은 녹화 중일 수 있어서 지우지 않음
         candidates = []
-        for cam in CAMERAS:
+        for cam in recorded_cameras():
             candidates += _segments(cam)[:-1]
         candidates.sort()
 
