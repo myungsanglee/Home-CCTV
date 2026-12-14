@@ -2,7 +2,7 @@ import logging
 import os
 import socket
 import time
-from threading import Thread, Lock
+from threading import Lock
 from urllib.parse import quote
 
 import av
@@ -175,7 +175,7 @@ class TapoCamera:
     cam_id: 스레드 이름, 로그에 쓰는 카메라 id. name: 로그 문장에 쓰는 이름 (예: 안방)
     """
 
-    def __init__(self, cam_id, name, ip, user, password, live_stream=STREAM):
+    def __init__(self, cam_id, name, ip, user, password, live_stream=STREAM, upside_down=False):
         self.cam_id = cam_id
         self.name = name
         self.ip = ip
@@ -184,6 +184,9 @@ class TapoCamera:
         self.rtsp_url = self.stream_url(STREAM)            # 움직임 감지, 예비 MJPEG (디코딩하므로 저화질)
         self.record_url = self.stream_url(RECORD_STREAM)   # 녹화 (고화질)
         self.live_url = self.stream_url(live_stream)       # 실시간 보기 (디코딩 없이 그대로 전달)
+        # 거꾸로 단 카메라: 화면은 Tapo 앱 설정으로 뒤집혀 오지만 모터 좌표는 그대로라
+        # 화면 기준 "오른쪽"이 모터의 왼쪽, "위"가 모터의 아래가 됨
+        self.ptz_sign = -1 if upside_down else 1
 
         self._frame = self._placeholder("Connecting to Tapo...")
         self._lock = Lock()
@@ -295,6 +298,7 @@ class TapoCamera:
 
     def move(self, direction, degrees):
         dx, dy = DIRECTIONS[direction]
+        dx, dy = dx * self.ptz_sign, dy * self.ptz_sign
         self._call_ptz("RelativeMove", {
             "Translation": {"PanTilt": {
                 "x": dx * degrees / PAN_DEG_PER_UNIT,

@@ -151,6 +151,7 @@ TAPO2_IP=<카메라 고정 IP>
 TAPO2_USER=<카메라 계정>
 TAPO2_PASSWORD=<카메라 계정 비밀번호>
 TAPO2_LIVE_STREAM=stream1   # (선택) 실시간 보기 화질, 기본 stream2(저화질)
+TAPO2_UPSIDE_DOWN=1         # (선택) 카메라를 거꾸로 달았으면 방향 버튼을 반대로
 ```
 
 ### 실행

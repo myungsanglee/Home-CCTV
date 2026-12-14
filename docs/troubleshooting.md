@@ -98,7 +98,7 @@ UUID=<USB 파티션 UUID>  /mnt/cctv  ext4  defaults,noatime,nofail,x-systemd.de
 
 ### `.env` 항목 (값은 저장소에 없음)
 
-`SECRET_KEY`, `MICHAEL_PASSWORD`, `NATALIA_PASSWORD`, `PI_CAMERA_NAME`, `TAPO_CAMERAS`(예: `tapo:안방,tapo2:서재`), 카메라마다 `<ID>_IP`, `<ID>_USER`, `<ID>_PASSWORD`, 선택으로 `<ID>_LIVE_STREAM` (서재 `TAPO2_LIVE_STREAM=stream1`) (`docs/cameras.md`)
+`SECRET_KEY`, `MICHAEL_PASSWORD`, `NATALIA_PASSWORD`, `PI_CAMERA_NAME`, `TAPO_CAMERAS`(예: `tapo:안방,tapo2:서재`), 카메라마다 `<ID>_IP`, `<ID>_USER`, `<ID>_PASSWORD`, 선택으로 `<ID>_LIVE_STREAM` (서재 `TAPO2_LIVE_STREAM=stream1`), `<ID>_UPSIDE_DOWN` (서재 `TAPO2_UPSIDE_DOWN=1`, 거꾸로 달아서) (`docs/cameras.md`)
 
 ---
 
@@ -514,3 +514,15 @@ UUID=<USB 파티션 UUID>  /mnt/cctv  ext4  defaults,noatime,nofail,x-systemd.de
 - 비밀번호 변경 순서를 0번 항목에 적었다: Tapo 앱 변경 → `.env` 수정 → 카메라 재부팅 → 서비스 재시작. 재부팅은 잠금을 푸는 역할도 한다.
 - 실제 Tapo에 틀린 계정으로 시험하지 않는다 (CLAUDE.md).
 - `.env`는 서비스가 시작할 때 한 번만 읽는다. 고친 뒤에는 반드시 서비스를 다시 시작한다.
+
+## 18. 거꾸로 단 Tapo의 웹 방향 버튼이 반대로 움직임
+
+**증상**: 서재 TC72를 거꾸로 달고 Tapo 앱에서 화면 반전을 켰다. 영상은 바로 보이고 Tapo 앱 버튼도 맞게 움직이는데, 웹 방향 버튼은 좌우·상하가 모두 반대였다.
+
+**진단**: 웹은 ONVIF로 모터에 상대 이동(RelativeMove)을 보낸다. 앱의 반전 설정이 ONVIF에 보이는지 확인했다: 영상 소스 설정(`GetVideoSourceConfigurations`)의 `Extension.Rotate`와 이미지 설정(`GetImagingSettings`)의 `Extension` 모두 두 카메라에서 비어 있었다.
+
+**근본 원인**: 화면 반전은 영상에만 적용되고 모터 좌표는 그대로다. Tapo 앱은 자기 설정을 알고 버튼 방향을 바꿔 주지만, ONVIF로 들어오는 명령은 바꾸지 않는다.
+
+**해결**: 카메라마다 `.env`에 `<ID>_UPSIDE_DOWN=1`을 두고, `TapoCamera.move`에서 좌우·상하 부호를 둘 다 뒤집는다 (화면을 180° 돌린 것이라 두 축 모두 반대). 서재는 `TAPO2_UPSIDE_DOWN=1`. 서비스를 다시 시작한 뒤 웹 버튼이 화면 방향대로 움직이는 것을 사용자가 확인했다.
+
+**재발 방지**: 카메라를 다시 똑바로 달면 Tapo 앱 반전을 끄고 `.env`에서 이 줄을 지운 뒤 서비스를 다시 시작한다. 이 설정은 git에 없고 `.env`에만 있다.

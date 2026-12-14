@@ -19,7 +19,7 @@ TP-Link Tapo 카메라를 Tapo 앱 대신 이 웹에서 쓰게 한다. 지금은
 | `rtsp_auth_failed(url)`, `is_auth_error(e)` | 카메라 계정 인증이 거절되는지(401) 확인 |
 | `diagnose(host, url, auth)` | 끊긴 이유: 네트워크 없음 / 연결 거부 / 인증 실패 / 영상만 끊김 |
 | `AuthGate` | 카메라 하나의 계정 인증 상태. 인증 실패 중 접속 시도를 한 곳으로 모으고 간격을 늘림 (아래 2-2) |
-| `TapoCamera(cam_id, name, ip, user, password)` | RTSP 영상 수신 스레드, 최신 프레임, PTZ (`move`, `center`), `last_move` |
+| `TapoCamera(cam_id, name, ip, user, password, live_stream, upside_down)` | RTSP 영상 수신 스레드, 최신 프레임, PTZ (`move`, `center`), `last_move` |
 | `TapoLive(camera)` | 보거나 듣는 사람이 있을 때만 stream2에 연결해서 영상(H.264 그대로)과 소리를 나눠 줌 |
 
 스레드 이름은 카메라마다 다르게 `tapo-camera:<id>`, `tapo-network:<id>`, `tapo-live:<id>`이고, 로그 문장에는 카메라 이름이 들어간다 ("서재 영상 연결이 끊김: …").
@@ -101,6 +101,7 @@ ONVIF PTZ 좌표는 좌우·위아래 모두 **-1 ~ 1**이다. C210 사양(좌�
 
 - 웹 버튼(↑↓←→, 1°~20°)은 **RelativeMove**(지금 위치에서 상대 이동)로 보낸다. 보낸 값만큼 좌표가 정확히 바뀌는 것을 확인했다.
 - **방향이 반대인 곳이 있다**: ContinuousMove `+x`는 실제로 오른쪽으로 돌지만 위치 값은 줄어든다. RelativeMove `+x`는 위치 값이 늘어 실제로는 왼쪽이다. 그래서 `DIRECTIONS`에서 오른쪽을 `-x`로 둔다.
+- **거꾸로 단 카메라** (`upside_down`, `.env`의 `<ID>_UPSIDE_DOWN=1`): 카메라를 뒤집어 달면 Tapo 앱의 "화면 반전"으로 영상은 바로 보이지만, 모터 좌표는 그대로다. 화면을 180° 돌린 것이므로 화면 기준 오른쪽은 모터의 왼쪽, 위는 모터의 아래가 된다. 그래서 `move`에서 좌우·상하 부호를 둘 다 뒤집는다(`ptz_sign = -1`). Tapo 앱은 자기 반전 설정을 알고 버튼을 맞춰 주지만, ONVIF로는 그 설정을 읽을 수 없어서(영상 소스 설정의 `Rotate`, 이미지 설정 모두 비어 있음) `.env`로 알려 준다. Center(0, 0)는 부호와 상관없다.
 - Center는 ONVIF "홈 위치"를 지원하지 않아서 **AbsoluteMove (0, 0)** 으로 보낸다.
 - PTZ를 부를 때마다 `last_move`를 갱신해서 움직임 감지가 이동 직후 4초를 쉬게 한다.
 - ONVIF 연결은 처음 쓸 때 만들고, 호출이 실패하면 버렸다가 다음 호출 때 다시 연결한다.

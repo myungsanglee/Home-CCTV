@@ -322,7 +322,8 @@ if __name__ == "__main__":
     picam = VideoGet().start()
     cameras[PI_ID] = Camera(PI_ID, pi_camera_name(os.environ), picam, MjpegStream(picam), pi_video, pi_audio)
     for cfg in tapo_configs(os.environ):
-        tapo = TapoCamera(cfg.id, cfg.name, cfg.ip, cfg.user, cfg.password, cfg.live_stream).start()
+        tapo = TapoCamera(cfg.id, cfg.name, cfg.ip, cfg.user, cfg.password, cfg.live_stream,
+                          cfg.upside_down).start()
         live = TapoLive(tapo)
         cameras[cfg.id] = Camera(cfg.id, cfg.name, tapo, MjpegStream(tapo), live.video, live.audio, ptz=tapo)
     logging.getLogger("cctv").info("카메라: " + ", ".join(f"{cam.name}({cam.id})" for cam in cameras.values()))

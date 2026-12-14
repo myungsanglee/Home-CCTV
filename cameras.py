@@ -9,6 +9,7 @@
     TAPO_IP=...   TAPO_USER=...   TAPO_PASSWORD=...     # id "tapo"  -> 접두어 TAPO_
     TAPO2_IP=...  TAPO2_USER=...  TAPO2_PASSWORD=...    # id "tapo2" -> 접두어 TAPO2_
     TAPO2_LIVE_STREAM=stream1                           # (선택) 실시간 보기 화질, 기본 stream2
+    TAPO2_UPSIDE_DOWN=1                                 # (선택) 카메라를 거꾸로 달았으면 방향 버튼을 반대로
 """
 import logging
 import re
@@ -23,6 +24,7 @@ CAMERA_ID_RE = re.compile(r"^[a-z][a-z0-9_]{0,19}$")
 # (C210은 stream2가 1280x720이지만 TC72는 640x360이라, 카메라마다 고를 수 있게 함)
 LIVE_STREAMS = ("stream1", "stream2")
 DEFAULT_LIVE_STREAM = "stream2"
+TRUE_VALUES = ("1", "true", "yes", "on")
 
 
 @dataclass(frozen=True)
@@ -33,6 +35,7 @@ class TapoConfig:
     user: str
     password: str = field(repr=False)  # 로그나 오류 메시지에 찍히지 않게
     live_stream: str = DEFAULT_LIVE_STREAM  # 실시간 보기(WebRTC)에 쓸 스트림
+    upside_down: bool = False  # 천장 등에 거꾸로 달아 Tapo 앱에서 화면을 뒤집었음 → 팬틸트 방향도 뒤집음
 
 
 @dataclass
@@ -78,6 +81,7 @@ def tapo_configs(env):
         if live_stream not in LIVE_STREAMS:
             log.warning(f"Tapo {name}({cam_id}): {prefix}LIVE_STREAM은 stream1 또는 stream2만 가능, {DEFAULT_LIVE_STREAM} 사용")
             live_stream = DEFAULT_LIVE_STREAM
+        upside_down = (env.get(prefix + "UPSIDE_DOWN") or "").strip().lower() in TRUE_VALUES
         used.add(cam_id)
-        configs.append(TapoConfig(cam_id, name, ip, user, password, live_stream))
+        configs.append(TapoConfig(cam_id, name, ip, user, password, live_stream, upside_down))
     return configs
